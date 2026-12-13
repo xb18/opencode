@@ -68,6 +68,23 @@ esac
 dry_run=false
 if [ "$channel" = pr ]; then dry_run=true; fi
 
+# Sidecar engines publish on channel=latest, which services/update allows only on dev workflow_dispatch (or pr dry-run).
+if { [ "$GITHUB_REF" = "refs/heads/dev" ] && [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; } || [ "$channel" = pr ]; then
+  b_plan=$(bash "$release_dir/engine-feed.sh" --plan browser)
+  o_plan=$(bash "$release_dir/engine-feed.sh" --plan office)
+  browser_engine=$(sed -n 's/^build=//p' <<< "$b_plan")
+  browser_cef=$(sed -n 's/^build_cef=//p' <<< "$b_plan")
+  cef_version=$(sed -n 's/^cef_version=//p' <<< "$b_plan")
+  browser_version=$(sed -n 's/^version=//p' <<< "$b_plan")
+  browser_release_version=$(sed -n 's/^release_version=//p' <<< "$b_plan")
+  office_engine=$(sed -n 's/^build=//p' <<< "$o_plan")
+  office_version=$(sed -n 's/^version=//p' <<< "$o_plan")
+  office_release_version=$(sed -n 's/^release_version=//p' <<< "$o_plan")
+else
+  browser_engine=false browser_cef=false cef_version="" browser_version="" browser_release_version=""
+  office_engine=false office_version="" office_release_version=""
+fi
+
 {
   echo "version=$version"
   echo "channel=$channel"
@@ -77,4 +94,12 @@ if [ "$channel" = pr ]; then dry_run=true; fi
   echo "desktop=$desktop"
   echo "node=$node"
   echo "release=$release"
+  echo "browser_engine=$browser_engine"
+  echo "browser_cef=$browser_cef"
+  echo "cef_version=$cef_version"
+  echo "browser_version=$browser_version"
+  echo "browser_release_version=$browser_release_version"
+  echo "office_engine=$office_engine"
+  echo "office_version=$office_version"
+  echo "office_release_version=$office_release_version"
 } | tee -a "$GITHUB_OUTPUT"
