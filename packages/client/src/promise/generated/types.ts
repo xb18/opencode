@@ -3006,6 +3006,8 @@ export type ConfigEntry =
           background?: boolean
           keep?: { tokens?: number }
           buffer?: ConfigCompactionPercent | number
+          threshold?: ConfigCompactionPercent | number
+          price_cliff?: boolean
         }
         skills?: Array<string>
         commands?: {

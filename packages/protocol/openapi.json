@@ -21503,6 +21503,21 @@
                     "maximum": 9007199254740991
                   }
                 ]
+              },
+              "threshold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Config.Compaction.Percent"
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 9007199254740991,
+                    "exclusiveMinimum": 0
+                  }
+                ]
+              },
+              "price_cliff": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false

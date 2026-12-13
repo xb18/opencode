@@ -1458,6 +1458,8 @@ declare module "opencode:plugin" {
         tokens?: number
       }
       buffer?: ConfigCompactionPercent | number
+      threshold?: ConfigCompactionPercent | number
+      price_cliff?: boolean
     }
     skills?: string[]
     commands?: Record<string, ConfigCommandEncoded>

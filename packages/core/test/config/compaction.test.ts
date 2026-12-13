@@ -146,6 +146,50 @@ describe("ConfigObservers.compaction", () => {
       yield* Effect.die(new Error("Timed out waiting for compaction config reload"))
     }),
   )
+
+  it.live("applies the threshold and price tier settings", () =>
+    Effect.gen(function* () {
+      const compaction = yield* SessionCompaction.Service
+      const config = yield* Config.Test
+      const bus = yield* Bus.Service
+      const usd = Money.USDPerMillionTokens.make
+      // A 1M window priced higher past 272k, which compacts at 231.2k by default.
+      const tiered = SessionRunnerModel.resolved(model, {
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        cost: [
+          { input: usd(2.5), output: usd(15), cache: { read: usd(0.25), write: usd(0) } },
+          {
+            tier: { type: "context", size: 272_000 },
+            input: usd(5),
+            output: usd(22.5),
+            cache: { read: usd(0.5), write: usd(0) },
+          },
+        ],
+        limit: { context: 1_000_000, output: 128_000 },
+      })
+      const due = (tokens: number) =>
+        compaction
+          .compact({ reason: "auto", context: { ...input(tokens).context, model: tiered } })
+          .pipe(Effect.map((outcome) => outcome.status !== "skipped"))
+      yield* config.setEntries([
+        new Document({
+          type: "document",
+          info: new Info({ compaction: new ConfigCompaction.Info({ price_cliff: false, threshold: 300_000 }) }),
+        }),
+        new Document({
+          type: "document",
+          info: new Info({ compaction: new ConfigCompaction.Info({ threshold: "50%" }) }),
+        }),
+      ])
+      expect(yield* due(231_199)).toBe(false)
+      expect(yield* due(231_200)).toBe(true)
+
+      yield* ConfigObservers.compaction.effect(host({ event: { subscribe: () => bus.subscribe(Event.Updated) } }))
+      // The whole window is in use, and the later document's threshold, half of it, replaced the earlier one.
+      expect(yield* due(499_999)).toBe(false)
+      expect(yield* due(500_000)).toBe(true)
+    }),
+  )
 })
 
 const session = Session.Info.make({

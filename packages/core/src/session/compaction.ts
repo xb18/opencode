@@ -42,6 +42,10 @@ export type Settings = {
   auto: boolean
   /** Room kept free below the model's limits before compacting: a share such as "20%", or tokens. Unset keeps 15%, and at least 16k, free. */
   buffer?: number | string
+  /** The most context a conversation reaches before automatic compaction: a share of the window such as "50%", or tokens. */
+  threshold?: number | string
+  /** Whether automatic compaction starts below the size past which the model charges more per token. Unset is on. */
+  priceCliff?: boolean
   /** Tokens of recent conversation kept verbatim beside the summary. */
   keep: number
   /** Summarize in the background as the context nears the threshold, so automatic compaction can swap it in. */
@@ -132,6 +136,12 @@ const RESERVE_MIN = 16_000
 const RESERVE_SHARE = 0.15
 /** A common window size, assumed for the compaction request when the model's window is unknown. */
 const UNKNOWN_WINDOW = 200_000
+/**
+ * A price tier below this is graduated pricing, not a long-context surcharge. Catalogs tier some models at 32k, and a
+ * window that small holds little beyond the instructions, the tools and the kept tail, so a session held under it
+ * would compact every few steps.
+ */
+const PRICE_WINDOW_MIN = 100_000
 /** A summary gets at least this much output, or the room left if less, even when the estimate margin leaves less. */
 const SUMMARY_OUTPUT_FLOOR = 32_000
 /**
@@ -297,7 +307,7 @@ export const layer = Layer.effect(
             .pipe(Effect.orElseSucceed(() => undefined)))) ??
         context.model
       const ceiling = calculateCeiling(model.limit, buffer)
-      // An unknown window never triggers auto compaction, but the compaction request still needs a size to aim for.
+      // An unknown window has no ceiling of its own, but the compaction request still needs a size to aim for.
       const cap = Number.isFinite(ceiling)
         ? ceiling
         : calculateCeiling({ ...model.limit, context: UNKNOWN_WINDOW }, buffer)
@@ -310,11 +320,8 @@ export const layer = Layer.effect(
 
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
-      if (
-        trigger.reason === "auto" &&
-        !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
-      )
-        return { status: "skipped" }
+      const ceiling = autoCeiling(context.model, settings)
+      if (trigger.reason === "auto" && !due(context, ceiling, trigger.estimate)) return { status: "skipped" }
       const held = precomputed.get(context.session.id)
       precomputed.delete(context.session.id)
       const native = context.model.compaction?.type === "native"
@@ -330,7 +337,9 @@ export const layer = Layer.effect(
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
       if (trigger.reason !== "manual")
         yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
-      const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
+      // The tail kept beside a swapped-in summary goes back into the session, so it has to leave room below the
+      // session's own ceiling as well.
+      const swapped = held ? yield* usePrecomputed(selected, held, Math.min(budget, ceiling), native) : undefined
       const compaction = swapped
         ? Effect.succeed(swapped)
         : native
@@ -364,9 +373,9 @@ export const layer = Layer.effect(
       if (!settings.background || !settings.auto) return
       const context = yield* load
       if (context.model.compaction?.type === "native") return
-      // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
-      // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
-      const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+      // Without a threshold in tokens, an unknown window has an infinite ceiling, which this never reaches. Past the
+      // ceiling it still starts: at the end of a turn, the next prompt then swaps it in instead of waiting for a summary.
+      const ceiling = autoCeiling(context.model, settings)
       const estimate = given ?? estimatePrompt(context)
       const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
       const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
@@ -420,7 +429,7 @@ export const layer = Layer.effect(
       precomputed.set(sessionID, {
         firstID: context.messages[0]?.id,
         keepID: anchor.id,
-        tailLimit: tailLimit(model.cap),
+        tailLimit: tailLimit(Math.min(model.cap, ceiling)),
         failures,
         usage,
         fiber,
@@ -1230,10 +1239,59 @@ export const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"],
   // With no window at all, only a provider rejection can limit the request.
   const window = inputWindow(limit)
   if (window <= 0) return Number.POSITIVE_INFINITY
-  const tokens = typeof buffer === "string" ? Math.round((window * Number.parseFloat(buffer)) / 100) : buffer
+  const tokens = shareOf(window, buffer)
   // A buffer that leaves no room, such as one set for a larger model, is ignored.
   if (tokens !== undefined && tokens < window) return window - tokens
   return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0)
+}
+
+/**
+ * The context size at which automatic compaction starts: the ceiling, or less where `priceCliff` or `threshold`
+ * put it. Neither changes how large a summary request may be; that stays `calculateCeiling`.
+ *
+ * Unless `priceCliff` is off, `standardPriceWindow` counts as an input limit. The reserve below it is also what
+ * usually keeps the summary request, which carries the whole conversation and the summary prompt, under the tier.
+ */
+export const autoCeiling = (
+  model: Pick<SessionContext.Loaded["model"], "limit" | "cost">,
+  settings: Pick<Settings, "buffer" | "threshold" | "priceCliff">,
+) => {
+  const window = inputWindow(model.limit)
+  // With no window at all, only a threshold in tokens or a provider rejection can limit the request.
+  if (window <= 0) return typeof settings.threshold === "number" ? settings.threshold : Number.POSITIVE_INFINITY
+  const priced = Math.min(window, (settings.priceCliff !== false && standardPriceWindow(model.cost)) || window)
+  return Math.min(
+    // A token buffer sized for the whole window leaves no room below the price tier and is ignored there, but it
+    // still counts where it compacts sooner, so this never starts later than the ceiling.
+    calculateCeiling(model.limit, settings.buffer),
+    calculateCeiling({ ...model.limit, input: priced }, settings.buffer),
+    shareOf(priced, settings.threshold) ?? Number.POSITIVE_INFINITY,
+  )
+}
+
+/** A share of the window such as "20%" in tokens; a token count stays as it is. */
+const shareOf = (window: number, value: number | string | undefined) =>
+  typeof value === "string" ? Math.round((window * Number.parseFloat(value)) / 100) : value
+
+/**
+ * The prompt size past which the model's long-context prices apply: the smallest context tier of at least
+ * `PRICE_WINDOW_MIN` with any price above the base ones, or undefined when there is none. A prompt past `tier.size`
+ * is billed at that tier's prices in full, often twice the base ones, so one step across it raises the price of every
+ * token of every later request.
+ */
+export const standardPriceWindow = (costs: SessionContext.Loaded["model"]["cost"]) => {
+  const base = costs.find((cost) => cost.tier === undefined)
+  if (!base) return undefined
+  const sizes = costs
+    .filter(
+      (cost) =>
+        cost.input > base.input ||
+        cost.output > base.output ||
+        cost.cache.read > base.cache.read ||
+        cost.cache.write > base.cache.write,
+    )
+    .flatMap((cost) => (cost.tier?.type === "context" && cost.tier.size >= PRICE_WINDOW_MIN ? [cost.tier.size] : []))
+  return sizes.length ? Math.min(...sizes) : undefined
 }
 
 /**

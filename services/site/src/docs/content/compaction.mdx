@@ -87,6 +87,8 @@ Add `compaction` to any [OpenCode configuration file](/config):
 | `background` | `true` | Write the summary ahead of time so automatic compaction doesn't wait for it. See [Background compaction](#background-compaction). |
 | `keep.tokens` | `15000` | Approximate recent conversation kept beside the summary. Larger values preserve more detail but leave less room for new work. |
 | `buffer` | `"15%"`, at least 16k | Share of the model's context window kept free. Automatic compaction starts once the conversation reaches the rest. Larger values compact earlier. |
+| `threshold` | none | Most context a conversation reaches before automatic compaction, as a token count or a share of the window. See [Threshold](#threshold). |
+| `price_cliff` | `true` | Compact before the conversation reaches the size past which the model charges more per token. See [Long-context pricing](#long-context-pricing). |
 
 `keep.tokens` accepts a non-negative integer.
 
@@ -104,11 +106,71 @@ Add `compaction` to any [OpenCode configuration file](/config):
 - A token count such as `20000` also works. The same count is a large share of a small window and a small share of a large one.
 - A token count at least as large as the model's window is ignored and the default applies.
 
+### Threshold
+
+`threshold` is the point where automatic compaction starts. As a token count, it is the same point on every model,
+which `buffer` cannot express:
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "compaction": {
+    "threshold": 200000,
+  },
+}
+```
+
+| Model window | `"threshold": 200000` compacts at |
+| ---: | ---: |
+| 128k | ~109k, as without it |
+| 400k | 200k |
+| 1M | 200k |
+
+- It only makes compaction start earlier. Where `buffer`, or the default, already compacts sooner, that applies.
+- A percentage such as `"50%"` is a share of the model's window: the same point as `"buffer": "50%"`, written from the other end.
+- A token count also gives automatic compaction to a model whose window is unknown.
+- It decides when automatic compaction starts, nothing else. Manual compaction, and recovery when a provider rejects a request as too long, are sized by the model's whole window.
+
+### Long-context pricing
+
+Some models charge more per token once a request passes a certain size, often twice as much past 200k or 272k
+tokens. The higher price applies to the whole request, not only to the part past that size, so a long session pays
+it on every step from then on.
+
+OpenCode reads these price tiers from the model catalog. By default it treats the largest request still billed at
+the lower prices as the model's window, so the session compacts before it costs more:
+
+| Model | Compacts at | With `"price_cliff": false` |
+| --- | ---: | ---: |
+| 1M window, priced higher past 272k | ~231k | 850k |
+| 1M window, priced higher past 200k | 170k | 850k |
+| 1M window, one price | 850k | 850k |
+
+- `buffer` and a percentage `threshold` are shares of that smaller window, and [background compaction](#background-compaction) starts ahead of it.
+- A token-count `buffer` sized for the whole window, such as `800000` on a 1M model, still applies where it compacts sooner. Compaction never starts later than it would without this setting.
+- It decides when to compact, not how much a summary request may hold: manual compaction and recovery from a rejected request are sized by the model's whole window.
+- Models with one price are unaffected. So are free models, and subscription plans, which list no prices.
+- Price tiers below 100k tokens are ignored: staying under one would leave too little room to work.
+
+Set `price_cliff` to `false` to use the whole window and accept the higher price:
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "compaction": {
+    "price_cliff": false,
+  },
+}
+```
+
 ### Window
 
 The window is the model's input limit (`limit.input`), capped at its context limit (`limit.context`). A model with
-only one of the two uses that one. A model with neither has no automatic compaction; OpenCode compacts once when the
-provider rejects a request as too long.
+only one of the two uses that one. A model with neither has no automatic compaction unless `threshold` is a token
+count; OpenCode compacts once when the provider rejects a request as too long.
+
+Where a model charges more past a certain request size, the window ends there instead, unless `price_cliff` is
+`false`. See [Long-context pricing](#long-context-pricing).
 
 Limit overrides in config replace one field at a time. When the catalog sets both limits, raising only
 `limit.context` leaves the window at the catalog's input limit, so set `limit.input` as well:
@@ -211,7 +273,7 @@ after    [ encrypted checkpoint + recent user messages ]
 | Topic | Behavior |
 | --- | --- |
 | Support | OpenAI Responses models. Support varies by deployment and model. |
-| Threshold | Same `auto` and `buffer` settings as summary compaction. Manual requests work too. |
+| Threshold | Same `auto`, `buffer`, `threshold` and `price_cliff` settings as summary compaction. Manual requests work too. |
 | Portability | An encrypted checkpoint only works with the same provider and model. If you switch models, the session continues from the original conversation instead. |
 | Too long | If the provider rejects a compaction as too long, OpenCode retries it with a smaller request. It does not switch to a summary. |
 

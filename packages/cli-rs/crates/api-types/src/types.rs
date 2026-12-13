@@ -14039,6 +14039,33 @@ impl ConfigEntryDocumentInfoCompactionBuffer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ConfigEntryDocumentInfoCompactionThreshold {
+    String(ConfigCompactionPercent),
+    Number(i64),
+    /// A shape this client does not know, kept as it arrived.
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for ConfigEntryDocumentInfoCompactionThreshold {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::de::union(deserializer, Self::from_raw)
+    }
+}
+
+impl ConfigEntryDocumentInfoCompactionThreshold {
+    fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::String(member));
+        }
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::Number(member));
+        }
+        raw.unknown().map(Self::Unknown)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ConfigEntryDocumentInfoCompaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14049,6 +14076,10 @@ pub struct ConfigEntryDocumentInfoCompaction {
     pub keep: Option<ConfigEntryDocumentInfoCompactionKeep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer: Option<ConfigEntryDocumentInfoCompactionBuffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<ConfigEntryDocumentInfoCompactionThreshold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_cliff: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

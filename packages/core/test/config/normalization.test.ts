@@ -577,6 +577,25 @@ describe("ConfigNormalize", () => {
       expect(result.encoded.compaction).toBeUndefined()
       expect(result.diagnostics.map((item) => [item.kind, item.path])).toEqual([["invalid", ["compaction", "buffer"]]])
     }
+
+    expect(normalized({ compaction: { threshold: 200_000, price_cliff: false } }).encoded.compaction).toEqual({
+      threshold: 200_000,
+      price_cliff: false,
+    })
+    expect(normalized({ compaction: { threshold: "50%" } }).encoded.compaction).toEqual({ threshold: "50%" })
+    // A threshold of nothing would compact before every step.
+    for (const threshold of [0, -1, 1.5, "0%", "100%", "200000", true]) {
+      const result = normalized({ compaction: { threshold } })
+      expect(result.encoded.compaction).toBeUndefined()
+      expect(result.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+        ["invalid", ["compaction", "threshold"]],
+      ])
+    }
+    const cliff = normalized({ compaction: { price_cliff: "off" } })
+    expect(cliff.encoded.compaction).toBeUndefined()
+    expect(cliff.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+      ["invalid", ["compaction", "price_cliff"]],
+    ])
   })
 
   test("distinguishes empty, mixed, and wholly malformed enabled provider lists", () => {
